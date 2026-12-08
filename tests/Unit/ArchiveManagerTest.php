@@ -1,0 +1,352 @@
+<?php
+
+namespace Tests\Unit;
+
+use Grafite\Archive\Concerns\Archiveable;
+use Grafite\Archive\Services\ArchiveManager;
+use Grafite\Archive\Services\ArchiveReader;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
+use PHPUnit\Framework\Attributes\DataProvider;
+use RuntimeException;
+use Tests\TestCase;
+
+class ArchiveManagerTest extends TestCase
+{
+    protected const DISK = 'archive-testing';
+
+    protected string $diskRoot;
+
+    public function setUp(): void
+    {
+        parent::setUp();
+
+        $this->diskRoot = sys_get_temp_dir().'/grafite-archive-tests-'.bin2hex(random_bytes(4));
+
+        config()->set('filesystems.disks.'.self::DISK, [
+            'driver' => 'local',
+            'root' => $this->diskRoot,
+        ]);
+
+        Schema::create('stream_entries', function ($table) {
+            $table->id();
+            $table->string('title');
+            $table->text('body')->nullable();
+            $table->timestamps();
+        });
+
+        Schema::create('stream_notes', function ($table) {
+            $table->id();
+            $table->unsignedBigInteger('stream_entry_id');
+            $table->string('note');
+        });
+    }
+
+    public function tearDown(): void
+    {
+        Schema::dropIfExists('stream_notes');
+        Schema::dropIfExists('stream_entries');
+
+        if (is_dir($this->diskRoot)) {
+            app('files')->deleteDirectory($this->diskRoot);
+        }
+
+        parent::tearDown();
+    }
+
+    public static function encryptionModes(): array
+    {
+        return [
+            'encrypted' => [true],
+            'unencrypted' => [false],
+        ];
+    }
+
+    #[DataProvider('encryptionModes')]
+    public function test_large_exports_use_bounded_memory_and_are_complete(bool $encrypt): void
+    {
+        if (! function_exists('memory_reset_peak_usage')) {
+            $this->markTestSkipped('memory_reset_peak_usage() requires PHP 8.2+.');
+        }
+
+        $rows = 20000;
+        $bodySize = 1000;
+        config()->set('archive.query.chunk_size', 500);
+
+        // A first, small export warms up one-time costs (class loading, encrypter, disk
+        // adapter) so the measurements below only reflect per-record work.
+        $this->seedEntries(2000, $bodySize);
+        $this->archiveMeasuringPeak($encrypt);
+        [$smallGrowth] = $this->archiveMeasuringPeak($encrypt);
+
+        $this->seedEntries($rows - 2000, $bodySize, 2001);
+        [$peakGrowth, $result] = $this->archiveMeasuringPeak($encrypt);
+
+        $payloadBytes = $rows * $bodySize;
+
+        $this->assertLessThan(
+            8 * 1024 * 1024,
+            $peakGrowth,
+            sprintf('Archiving %d bytes of records grew peak memory by %d bytes.', $payloadBytes, $peakGrowth)
+        );
+        $this->assertLessThan(
+            $smallGrowth + 1024 * 1024,
+            $peakGrowth,
+            sprintf('Peak memory grew from %d bytes (2k rows) to %d bytes (20k rows).', $smallGrowth, $peakGrowth)
+        );
+
+        $this->assertSame($rows, $result['record_count']);
+        $this->assertSame(40, $result['manifest']['chunk_count']);
+        $this->assertSame(500, $result['manifest']['chunk_size']);
+
+        $expectedId = 1;
+        $count = 0;
+
+        foreach (app(ArchiveReader::class)->records(self::DISK, $result['path']) as $record) {
+            $this->assertSame($expectedId++, $record['id']);
+            $this->assertSame($bodySize, strlen($record['body']));
+            $count++;
+        }
+
+        $this->assertSame($rows, $count);
+    }
+
+    public function test_it_uses_the_configured_chunk_size(): void
+    {
+        $this->seedEntries(5);
+        config()->set('archive.query.chunk_size', 2);
+
+        $result = $this->manager()->archive(StreamEntry::class, ['disk' => self::DISK]);
+
+        $this->assertSame(5, $result['record_count']);
+        $this->assertSame(3, $result['manifest']['chunk_count']);
+        $this->assertCount(4, $this->lines($result['path']));
+        $this->assertCount(5, app(ArchiveReader::class)->records(self::DISK, $result['path'])->all());
+    }
+
+    public function test_unencrypted_archives_write_one_record_per_line(): void
+    {
+        $this->seedEntries(3);
+
+        $result = $this->manager()->archive(StreamEntry::class, [
+            'disk' => self::DISK,
+            'encrypt' => false,
+            'chunk_size' => 2,
+        ]);
+
+        $lines = $this->lines($result['path']);
+
+        $this->assertStringEndsWith('.archive.jsonl', $result['path']);
+        $this->assertCount(4, $lines);
+        $this->assertSame('Entry 1', json_decode($lines[1], true)['title']);
+        $this->assertSame('Entry 3', json_decode($lines[3], true)['title']);
+    }
+
+    public function test_an_empty_export_produces_a_valid_archive(): void
+    {
+        $result = $this->manager()->archive(StreamEntry::class, ['disk' => self::DISK]);
+
+        $this->assertSame(0, $result['record_count']);
+        $this->assertSame(0, $result['manifest']['chunk_count']);
+        $this->assertSame([], app(ArchiveReader::class)->records(self::DISK, $result['path'])->all());
+    }
+
+    public function test_dry_run_counts_without_writing(): void
+    {
+        $this->seedEntries(7);
+
+        $result = $this->manager()->archive(StreamEntry::class, [
+            'disk' => self::DISK,
+            'dry_run' => true,
+            'chunk_size' => 3,
+        ]);
+
+        $this->assertNull($result['path']);
+        $this->assertSame(7, $result['record_count']);
+        $this->assertSame(3, $result['manifest']['chunk_count']);
+        $this->assertSame([], Storage::disk(self::DISK)->allFiles());
+    }
+
+    public function test_relationships_are_eager_loaded_per_chunk(): void
+    {
+        $this->seedEntries(3);
+        DB::table('stream_notes')->insert([
+            ['stream_entry_id' => 1, 'note' => 'first'],
+            ['stream_entry_id' => 3, 'note' => 'third'],
+        ]);
+
+        $result = $this->manager()->archive(StreamEntry::class, [
+            'disk' => self::DISK,
+            'relationships' => ['notes'],
+            'chunk_size' => 2,
+        ]);
+
+        $records = app(ArchiveReader::class)->records(self::DISK, $result['path'])->all();
+
+        $this->assertSame(['notes'], $result['manifest']['filters']['relationships']);
+        $this->assertSame('first', $records[0]['notes'][0]['note']);
+        $this->assertSame([], $records[1]['notes']);
+        $this->assertSame('third', $records[2]['notes'][0]['note']);
+    }
+
+    public function test_reader_rejects_a_dropped_chunk(): void
+    {
+        $path = $this->encryptedArchiveOfThreeChunks();
+        $lines = $this->lines($path);
+        unset($lines[2]);
+        $this->rewrite($path, $lines);
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('out of order');
+
+        app(ArchiveReader::class)->records(self::DISK, $path)->all();
+    }
+
+    public function test_reader_rejects_a_truncated_archive(): void
+    {
+        $path = $this->encryptedArchiveOfThreeChunks();
+        $lines = $this->lines($path);
+        array_pop($lines);
+        $this->rewrite($path, $lines);
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('chunk_count mismatch');
+
+        app(ArchiveReader::class)->records(self::DISK, $path)->all();
+    }
+
+    public function test_reader_rejects_reordered_chunks(): void
+    {
+        $path = $this->encryptedArchiveOfThreeChunks();
+        $lines = $this->lines($path);
+        [$lines[1], $lines[2]] = [$lines[2], $lines[1]];
+        $this->rewrite($path, $lines);
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('out of order');
+
+        app(ArchiveReader::class)->records(self::DISK, $path)->all();
+    }
+
+    public function test_reader_rejects_chunks_spliced_from_another_archive(): void
+    {
+        $path = $this->encryptedArchiveOfThreeChunks();
+        $otherPath = $this->encryptedArchiveOfThreeChunks('other');
+        $lines = $this->lines($path);
+        $lines[1] = $this->lines($otherPath)[1];
+        $this->rewrite($path, $lines);
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('different archive');
+
+        app(ArchiveReader::class)->records(self::DISK, $path)->all();
+    }
+
+    public function test_reader_rejects_a_tampered_manifest(): void
+    {
+        $path = $this->encryptedArchiveOfThreeChunks();
+        $lines = $this->lines($path);
+        $header = json_decode($lines[0], true);
+        $header['manifest']['record_count'] = 99;
+        $lines[0] = json_encode($header);
+        $this->rewrite($path, $lines);
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('does not match its seal');
+
+        app(ArchiveReader::class)->records(self::DISK, $path)->all();
+    }
+
+    public function test_reader_rejects_unsupported_formats(): void
+    {
+        Storage::disk(self::DISK)->put('legacy.archive.json', json_encode(['manifest' => [], 'payload' => '']));
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('not a supported archive format');
+
+        app(ArchiveReader::class)->header(self::DISK, 'legacy.archive.json');
+    }
+
+    protected function archiveMeasuringPeak(bool $encrypt): array
+    {
+        gc_collect_cycles();
+        $baseline = memory_get_usage();
+        memory_reset_peak_usage();
+
+        $result = $this->manager()->archive(StreamEntry::class, [
+            'disk' => self::DISK,
+            'encrypt' => $encrypt,
+        ]);
+
+        return [memory_get_peak_usage() - $baseline, $result];
+    }
+
+    protected function manager(): ArchiveManager
+    {
+        return app(ArchiveManager::class);
+    }
+
+    protected function seedEntries(int $count, int $bodySize = 10, int $startId = 1): void
+    {
+        $body = str_repeat('x', $bodySize);
+
+        foreach (array_chunk(range($startId, $startId + $count - 1), 500) as $ids) {
+            DB::table('stream_entries')->insert(array_map(fn (int $id) => [
+                'id' => $id,
+                'title' => "Entry {$id}",
+                'body' => $body,
+                'created_at' => '2024-01-01 00:00:00',
+                'updated_at' => '2024-01-01 00:00:00',
+            ], $ids));
+        }
+    }
+
+    protected function encryptedArchiveOfThreeChunks(string $subPath = 'archives'): string
+    {
+        if (! DB::table('stream_entries')->exists()) {
+            $this->seedEntries(5);
+        }
+
+        return $this->manager()->archive(StreamEntry::class, [
+            'disk' => self::DISK,
+            'path' => $subPath,
+            'chunk_size' => 2,
+        ])['path'];
+    }
+
+    protected function lines(string $path): array
+    {
+        return array_values(array_filter(explode("\n", Storage::disk(self::DISK)->get($path))));
+    }
+
+    protected function rewrite(string $path, array $lines): void
+    {
+        Storage::disk(self::DISK)->put($path, implode("\n", $lines)."\n");
+    }
+}
+
+class StreamEntry extends Model
+{
+    use Archiveable;
+
+    protected $table = 'stream_entries';
+
+    protected $guarded = [];
+
+    public function notes(): HasMany
+    {
+        return $this->hasMany(StreamNote::class);
+    }
+}
+
+class StreamNote extends Model
+{
+    protected $table = 'stream_notes';
+
+    protected $guarded = [];
+
+    public $timestamps = false;
+}

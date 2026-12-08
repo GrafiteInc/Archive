@@ -4,6 +4,7 @@ namespace Grafite\Archive;
 
 use Grafite\Archive\Commands\ArchiveRunCommand;
 use Grafite\Archive\Services\ArchiveManager;
+use Grafite\Archive\Services\ArchiveReader;
 use Illuminate\Support\ServiceProvider;
 
 class GrafiteArchiveProvider extends ServiceProvider
@@ -35,6 +36,8 @@ class GrafiteArchiveProvider extends ServiceProvider
         $this->app->singleton(ArchiveManager::class, function ($app) {
             return new ArchiveManager($app['config'], $app['files']);
         });
+
+        $this->app->singleton(ArchiveReader::class);
 
         $this->commands([
             ArchiveRunCommand::class,

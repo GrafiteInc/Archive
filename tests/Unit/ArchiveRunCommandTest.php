@@ -3,10 +3,10 @@
 namespace Tests\Unit;
 
 use Grafite\Archive\Concerns\Archiveable;
+use Grafite\Archive\Services\ArchiveReader;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Artisan;
-use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Tests\TestCase;
@@ -75,14 +75,19 @@ class ArchiveRunCommandTest extends TestCase
 
         $this->assertCount(1, $files);
 
-        $archive = json_decode(Storage::disk('archive-testing')->get($files[0]), true, 512, JSON_THROW_ON_ERROR);
-        $decryptedPayload = json_decode(Crypt::decryptString($archive['payload']), true, 512, JSON_THROW_ON_ERROR);
+        $this->assertStringEndsWith('.archive.enc', $files[0]);
 
-        $this->assertTrue($archive['encrypted']);
-        $this->assertSame(TestArticle::class, $archive['manifest']['model']);
-        $this->assertSame(1, $archive['manifest']['record_count']);
-        $this->assertSame('Old Post', $decryptedPayload['records'][0]['title']);
-        $this->assertStringNotContainsString('Old Post', $archive['payload']);
+        $reader = app(ArchiveReader::class);
+        $header = $reader->header('archive-testing', $files[0]);
+        $records = $reader->records('archive-testing', $files[0])->all();
+
+        $this->assertTrue($header['encrypted']);
+        $this->assertSame(2, $header['version']);
+        $this->assertSame(TestArticle::class, $header['manifest']['model']);
+        $this->assertSame(1, $header['manifest']['record_count']);
+        $this->assertSame(1, $header['manifest']['chunk_count']);
+        $this->assertSame('Old Post', $records[0]['title']);
+        $this->assertStringNotContainsString('Old Post', Storage::disk('archive-testing')->get($files[0]));
     }
 
     public function test_it_can_disable_model_default_scopes_from_the_cli(): void
@@ -114,13 +119,17 @@ class ArchiveRunCommandTest extends TestCase
         $files = Storage::disk('archive-testing')->files('archives');
         $this->assertCount(1, $files);
 
-        $archive = json_decode(Storage::disk('archive-testing')->get($files[0]), true, 512, JSON_THROW_ON_ERROR);
-        $payload = json_decode($archive['payload'], true, 512, JSON_THROW_ON_ERROR);
+        $this->assertStringEndsWith('.archive.jsonl', $files[0]);
 
-        $this->assertFalse($archive['encrypted']);
-        $this->assertSame([], $archive['manifest']['filters']['scopes']);
-        $this->assertSame(2, $archive['manifest']['record_count']);
-        $this->assertSame(['Old Published Post', 'Old Draft Post'], array_column($payload['records'], 'title'));
+        $reader = app(ArchiveReader::class);
+        $header = $reader->header('archive-testing', $files[0]);
+        $records = $reader->records('archive-testing', $files[0])->all();
+
+        $this->assertFalse($header['encrypted']);
+        $this->assertNull($header['seal']);
+        $this->assertSame([], $header['manifest']['filters']['scopes']);
+        $this->assertSame(2, $header['manifest']['record_count']);
+        $this->assertSame(['Old Published Post', 'Old Draft Post'], array_column($records, 'title'));
     }
 }
 

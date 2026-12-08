@@ -7,6 +7,7 @@ use DateTimeInterface;
 use Grafite\Archive\Concerns\Archiveable;
 use Illuminate\Config\Repository;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Filesystem\Filesystem;
 use Illuminate\Support\Carbon;
@@ -24,18 +25,145 @@ class ArchiveManager
     ) {
     }
 
+    public const FORMAT = 'grafite-archive';
+
+    public const VERSION = 2;
+
+    protected const TEMP_STREAM = 'php://temp/maxmemory:2097152';
+
     public function archive(string $modelClass, array $options = []): array
     {
         $model = $this->resolveModel($modelClass);
         $relationships = $this->resolveRelationships($model, $options);
         $scopes = $this->resolveScopes($model, $options);
         $query = $this->buildQuery($model, $options, $scopes, $relationships);
-        $records = $query->get()->map(fn (Model $record) => $record->toArray())->values()->all();
+        $chunkSize = $this->resolveChunkSize($options);
+        $encrypted = (bool) ($options['encrypt'] ?? $this->config->get('archive.encryption.enabled', true));
 
-        $manifest = [
-            'version' => 1,
+        if ((bool) ($options['dry_run'] ?? false)) {
+            $recordCount = $query->count();
+            $manifest = $this->buildManifest($model, $modelClass, $options, $scopes, $relationships, [
+                'archive_id' => null,
+                'record_count' => $recordCount,
+                'chunk_size' => $chunkSize,
+                'chunk_count' => (int) ceil($recordCount / $chunkSize),
+            ]);
+
+            return [
+                'model' => $modelClass,
+                'path' => null,
+                'record_count' => $recordCount,
+                'manifest' => $manifest,
+            ];
+        }
+
+        $archiveId = (string) Str::uuid();
+        $body = $this->openTempStream();
+        $output = null;
+
+        try {
+            $recordCount = 0;
+            $chunkCount = 0;
+
+            $query->chunkById(
+                $chunkSize,
+                function (Collection $chunk) use ($body, $encrypted, $archiveId, &$recordCount, &$chunkCount) {
+                    $recordCount += $this->writeChunk($body, $chunk, $encrypted, $archiveId, $chunkCount);
+                    $chunkCount++;
+                },
+                $model->getQualifiedKeyName(),
+                $model->getKeyName()
+            );
+
+            $manifest = $this->buildManifest($model, $modelClass, $options, $scopes, $relationships, [
+                'archive_id' => $archiveId,
+                'record_count' => $recordCount,
+                'chunk_size' => $chunkSize,
+                'chunk_count' => $chunkCount,
+            ]);
+
+            $disk = (string) (($options['disk'] ?? null) ?: $this->config->get('archive.disk', 'local'));
+            $path = $this->archivePath($modelClass, $encrypted, $options['path'] ?? null);
+
+            $output = $this->openTempStream();
+            $this->writeLine($output, $this->encodeJson($this->buildHeader($manifest, $encrypted)));
+
+            rewind($body);
+
+            if (stream_copy_to_stream($body, $output) === false) {
+                throw new RuntimeException('Unable to assemble the archive stream.');
+            }
+
+            rewind($output);
+
+            if (Storage::disk($disk)->writeStream($path, $output) === false) {
+                throw new RuntimeException("Unable to write archive [{$path}] to disk [{$disk}].");
+            }
+        } finally {
+            fclose($body);
+
+            if (is_resource($output)) {
+                fclose($output);
+            }
+        }
+
+        return [
             'model' => $modelClass,
-            'record_count' => count($records),
+            'path' => $path,
+            'record_count' => $recordCount,
+            'manifest' => $manifest,
+        ];
+    }
+
+    /**
+     * Write one chunk of records to the body stream and return how many were written.
+     *
+     * Unencrypted archives get one JSON record per line. Encrypted archives get one
+     * independently encrypted line per chunk, tagged with the archive id and the
+     * chunk index so a reader can detect reordered, dropped or spliced chunks.
+     *
+     * @param  resource  $stream
+     */
+    protected function writeChunk($stream, Collection $chunk, bool $encrypted, string $archiveId, int $index): int
+    {
+        if (! $encrypted) {
+            foreach ($chunk as $record) {
+                $this->writeLine($stream, $this->encodeJson($record->toArray()));
+            }
+
+            return $chunk->count();
+        }
+
+        $records = [];
+
+        foreach ($chunk as $record) {
+            $records[] = $record->toArray();
+        }
+
+        $this->writeLine($stream, Crypt::encryptString($this->encodeJson([
+            'archive_id' => $archiveId,
+            'index' => $index,
+            'records' => $records,
+        ])));
+
+        return count($records);
+    }
+
+    protected function buildManifest(
+        Model $model,
+        string $modelClass,
+        array $options,
+        array $scopes,
+        array $relationships,
+        array $counts,
+    ): array {
+        return [
+            'version' => self::VERSION,
+            'archive_id' => $counts['archive_id'],
+            'model' => $modelClass,
+            'record_count' => $counts['record_count'],
+            'chunk_size' => $counts['chunk_size'],
+            'chunk_count' => $counts['chunk_count'],
             'exported_at' => now()->toIso8601String(),
             'date_column' => $model->archiveDateColumn(),
             'filters' => [
@@ -45,38 +173,61 @@ class ArchiveManager
                 'relationships' => $relationships,
             ],
         ];
+    }
 
-        $payload = json_encode(['records' => $records], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR);
-        $encrypted = (bool) ($options['encrypt'] ?? $this->config->get('archive.encryption.enabled', true));
-        $archive = [
-            'manifest' => $manifest,
+    /**
+     * The header is plaintext, so encrypted archives carry an encrypted seal of
+     * the counts that a reader can use to authenticate the manifest.
+     */
+    protected function buildHeader(array $manifest, bool $encrypted): array
+    {
+        return [
+            'format' => self::FORMAT,
+            'version' => self::VERSION,
             'encrypted' => $encrypted,
-            'payload' => $encrypted ? Crypt::encryptString($payload) : $payload,
+            'manifest' => $manifest,
+            'seal' => $encrypted
+                ? Crypt::encryptString($this->encodeJson([
+                    'archive_id' => $manifest['archive_id'],
+                    'record_count' => $manifest['record_count'],
+                    'chunk_count' => $manifest['chunk_count'],
+                ]))
+                : null,
         ];
+    }
 
-        if ((bool) ($options['dry_run'] ?? false)) {
-            return [
-                'model' => $modelClass,
-                'path' => null,
-                'record_count' => $manifest['record_count'],
-                'manifest' => $manifest,
-            ];
+    protected function resolveChunkSize(array $options): int
+    {
+        return max(1, (int) ($options['chunk_size'] ?? $this->config->get('archive.query.chunk_size', 500)));
+    }
+
+    /**
+     * @return resource
+     */
+    protected function openTempStream()
+    {
+        $stream = fopen(self::TEMP_STREAM, 'w+b');
+
+        if ($stream === false) {
+            throw new RuntimeException('Unable to open a temporary stream for the archive.');
         }
 
-        $disk = (string) ($options['disk'] ?: $this->config->get('archive.disk', 'local'));
-        $path = $this->archivePath($modelClass, $encrypted, $options['path'] ?? null);
+        return $stream;
+    }
 
-        Storage::disk($disk)->put(
-            $path,
-            json_encode($archive, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR)
-        );
+    /**
+     * @param  resource  $stream
+     */
+    protected function writeLine($stream, string $line): void
+    {
+        if (fwrite($stream, $line."\n") === false) {
+            throw new RuntimeException('Unable to write to the temporary archive stream.');
+        }
+    }
 
-        return [
-            'model' => $modelClass,
-            'path' => $path,
-            'record_count' => $manifest['record_count'],
-            'manifest' => $manifest,
-        ];
+    protected function encodeJson(array $value): string
+    {
+        return json_encode($value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
     }
 
     protected function resolveModel(string $modelClass): Model
@@ -186,7 +337,7 @@ class ArchiveManager
         $basePath = trim((string) ($pathOverride ?: $this->config->get('archive.path', 'archives')), '/');
         $stamp = now()->format('YmdHis');
         $modelName = Str::snake(class_basename($modelClass));
-        $extension = $encrypted ? 'archive.enc' : 'archive.json';
+        $extension = $encrypted ? 'archive.enc' : 'archive.jsonl';
 
         return $basePath.'/'.$modelName.'-'.$stamp.'.'.$extension;
     }

@@ -49,6 +49,30 @@ php artisan archive:run --model="App\\Models\\Post" --before="2024-12-31 23:59:5
 
 Exports are encrypted by default using Laravel's `APP_KEY`. You can configure default models, scopes, relationships, archive disk, and archive path in `config/archive.php`, then override those defaults from the command line with options such as `--scope`, `--with`, `--without-scopes`, `--without-relationships`, `--unencrypted`, and `--dry-run`.
 
+### Archive Format
+
+Archives are streamed in chunks of `archive.query.chunk_size` records (default `500`), so memory use stays flat regardless of how many records are exported. Each archive is a JSON Lines file:
+
+- **Line 1** is a header: `{"format":"grafite-archive","version":2,"encrypted":...,"manifest":{...},"seal":...}`. The manifest includes `archive_id`, `record_count`, `chunk_size`, `chunk_count`, and the filters used.
+- **Unencrypted archives** (`*.archive.jsonl`) contain one record per line.
+- **Encrypted archives** (`*.archive.enc`) contain one encrypted chunk per line. Each chunk is encrypted independently and carries the archive id and its index. The header `seal` is an encrypted copy of the counts, so reordered, missing, truncated, or swapped-in chunks are detected.
+
+Read an archive back as a lazy stream of records with `ArchiveReader`, which verifies integrity as it reads:
+
+```php
+use Grafite\Archive\Services\ArchiveReader;
+
+$reader = app(ArchiveReader::class);
+
+$reader->header('s3', $path)['manifest'];
+
+$reader->records('s3', $path)->each(function (array $record) {
+    // ...
+});
+```
+
+> Archives written before version 2 (a single JSON document with one encrypted `payload`) are not readable by `ArchiveReader`.
+
 ## Documentation
 
 [https://documentation.grafite.ca/docs/utilities-archive](https://documentation.grafite.ca/docs/utilities-archive)
