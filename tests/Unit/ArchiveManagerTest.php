@@ -5,12 +5,15 @@ namespace Tests\Unit;
 use Grafite\Archive\Concerns\Archiveable;
 use Grafite\Archive\Services\ArchiveManager;
 use Grafite\Archive\Services\ArchiveReader;
+use Illuminate\Database\Eloquent\Attributes\Scope;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
+use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
 use Tests\TestCase;
@@ -255,6 +258,110 @@ class ArchiveManagerTest extends TestCase
         $this->assertSame('third', $records[2]['notes'][0]['note']);
     }
 
+    public static function builderMethodScopes(): array
+    {
+        return [
+            'delete' => ['delete'],
+            'forceDelete' => ['forceDelete'],
+            'truncate' => ['truncate'],
+            'update' => ['update:title,x'],
+            'whereRaw' => ['whereRaw:1=1'],
+            'selectRaw' => ['selectRaw:1'],
+            'orWhereRaw' => ['orWhereRaw:1=1'],
+            'toBase' => ['toBase'],
+            'snake-cased whereRaw' => ['where_raw:1=1'],
+            'non-identifier name' => ['->delete'],
+        ];
+    }
+
+    #[DataProvider('builderMethodScopes')]
+    public function test_builder_methods_cannot_be_invoked_as_scopes(string $scope): void
+    {
+        $this->seedEntries(3);
+
+        foreach ([false, true] as $dryRun) {
+            $this->assertScopeRejected(ScopedStreamEntry::class, [$scope], null, $dryRun);
+        }
+
+        $this->assertSame(3, DB::table('stream_entries')->count());
+        $this->assertSame(['Entry 1', 'Entry 2', 'Entry 3'], DB::table('stream_entries')->orderBy('id')->pluck('title')->all());
+    }
+
+    public function test_a_local_scope_that_is_not_allowed_is_rejected(): void
+    {
+        $this->seedEntries(2);
+
+        $this->assertScopeRejected(ScopedStreamEntry::class, ['secret'], 'Scope [secret] is not an allowed archive scope');
+    }
+
+    public function test_an_allowed_scope_that_is_not_a_local_scope_is_rejected(): void
+    {
+        $this->seedEntries(2);
+        config()->set('archive.query.allowed_scopes', ['ghost', 'delete']);
+
+        $this->assertScopeRejected(PlainScopedStreamEntry::class, ['ghost'], 'is not a local scope');
+        $this->assertScopeRejected(PlainScopedStreamEntry::class, ['delete'], 'is not a local scope');
+        $this->assertSame(2, DB::table('stream_entries')->count());
+    }
+
+    public function test_allowed_scopes_are_applied_with_arguments(): void
+    {
+        $this->seedEntries(5);
+
+        $this->assertSame(1, $this->dryRunCount(ScopedStreamEntry::class, ['titled:Entry 2']));
+        $this->assertSame(3, $this->dryRunCount(ScopedStreamEntry::class, ['id_between:2,4']));
+        $this->assertSame(4, $this->dryRunCount(ScopedStreamEntry::class, ['id-between:2']));
+        $this->assertSame(2, $this->dryRunCount(ScopedStreamEntry::class, ['titleIn:Entry 1,Entry 5']));
+        $this->assertSame(2, $this->dryRunCount(ScopedStreamEntry::class, ['recent']));
+
+        $result = $this->manager()->archive(ScopedStreamEntry::class, [
+            'disk' => self::DISK,
+            'scopes' => ['titled:Entry 3'],
+        ]);
+
+        $records = app(ArchiveReader::class)->records(self::DISK, $result['path'])->all();
+
+        $this->assertSame(['titled:Entry 3'], $result['manifest']['filters']['scopes']);
+        $this->assertSame(['Entry 3'], array_column($records, 'title'));
+    }
+
+    public function test_default_scopes_are_allowed_without_being_listed(): void
+    {
+        $this->seedEntries(3);
+        config()->set('archive.query.scopes', ['titled:Entry 1']);
+
+        $this->assertSame(1, $this->dryRunCount(PlainScopedStreamEntry::class, []));
+        $this->assertSame(1, $this->dryRunCount(PlainScopedStreamEntry::class, ['titled:Entry 2']));
+    }
+
+    public function test_config_allowed_scopes_apply_when_the_model_declares_none(): void
+    {
+        $this->seedEntries(3);
+
+        $this->assertScopeRejected(PlainScopedStreamEntry::class, ['titled:Entry 2'], 'is not an allowed archive scope');
+
+        config()->set('archive.query.allowed_scopes', ['titled']);
+
+        $this->assertSame(1, $this->dryRunCount(PlainScopedStreamEntry::class, ['titled:Entry 2']));
+    }
+
+    public function test_scope_arguments_are_validated(): void
+    {
+        $this->seedEntries(2);
+
+        $this->assertScopeRejected(ScopedStreamEntry::class, ['titled'], 'expects 1 argument(s), 0 given');
+        $this->assertScopeRejected(ScopedStreamEntry::class, ['titled:a,b'], 'expects 1 argument(s), 2 given');
+        $this->assertScopeRejected(ScopedStreamEntry::class, ['idBetween:1,2,3'], 'expects 1 to 2 argument(s), 3 given');
+        $this->assertScopeRejected(ScopedStreamEntry::class, ['recent:1'], 'expects 0 argument(s), 1 given');
+        $this->assertScopeRejected(ScopedStreamEntry::class, ['titled:'.str_repeat('x', 256)], 'invalid argument');
+        $this->assertScopeRejected(ScopedStreamEntry::class, ["titled:Entry\x001"], 'invalid argument');
+    }
+
+    public function test_non_string_scopes_are_rejected(): void
+    {
+        $this->assertScopeRejected(ScopedStreamEntry::class, [['delete']], 'must be strings');
+    }
+
     public function test_reader_rejects_a_dropped_chunk(): void
     {
         $path = $this->encryptedArchiveOfThreeChunks();
@@ -352,6 +459,36 @@ class ArchiveManagerTest extends TestCase
         return app(ArchiveManager::class);
     }
 
+    protected function dryRunCount(string $modelClass, array $scopes): int
+    {
+        return $this->manager()->archive($modelClass, [
+            'disk' => self::DISK,
+            'scopes' => $scopes,
+            'dry_run' => true,
+        ])['record_count'];
+    }
+
+    protected function assertScopeRejected(string $modelClass, array $scopes, ?string $message, bool $dryRun = false): void
+    {
+        try {
+            $this->manager()->archive($modelClass, [
+                'disk' => self::DISK,
+                'scopes' => $scopes,
+                'dry_run' => $dryRun,
+            ]);
+        } catch (InvalidArgumentException $exception) {
+            if ($message !== null) {
+                $this->assertStringContainsString($message, $exception->getMessage());
+            }
+
+            $this->assertSame([], Storage::disk(self::DISK)->allFiles());
+
+            return;
+        }
+
+        $this->fail('Expected scopes ['.json_encode($scopes).'] to be rejected.');
+    }
+
     protected function seedEntries(int $count, int $bodySize = 10, int $startId = 1): void
     {
         $body = str_repeat('x', $bodySize);
@@ -414,6 +551,57 @@ class UpdatedStreamEntry extends Model
     protected $guarded = [];
 
     protected string $archiveDateColumn = 'updated_at';
+}
+
+class ScopedStreamEntry extends Model
+{
+    use Archiveable;
+
+    protected $table = 'stream_entries';
+
+    protected $guarded = [];
+
+    protected array $archiveAllowedScopes = ['titled', 'idBetween', 'title_in', 'recent'];
+
+    public function scopeTitled(Builder $query, string $title): void
+    {
+        $query->where('title', $title);
+    }
+
+    public function scopeIdBetween(Builder $query, $from, $to = null): void
+    {
+        $query->where('id', '>=', (int) $from)->when($to !== null, fn ($q) => $q->where('id', '<=', (int) $to));
+    }
+
+    public function scopeTitleIn(Builder $query, string ...$titles): void
+    {
+        $query->whereIn('title', $titles);
+    }
+
+    public function scopeSecret(Builder $query): void
+    {
+        $query->where('id', '>', 0);
+    }
+
+    #[Scope]
+    protected function recent(Builder $query): void
+    {
+        $query->where('id', '>', 3);
+    }
+}
+
+class PlainScopedStreamEntry extends Model
+{
+    use Archiveable;
+
+    protected $table = 'stream_entries';
+
+    protected $guarded = [];
+
+    public function scopeTitled(Builder $query, string $title): void
+    {
+        $query->where('title', $title);
+    }
 }
 
 class StreamNote extends Model

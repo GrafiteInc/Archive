@@ -49,6 +49,33 @@ php artisan archive:run --model="App\\Models\\Post" --before="2024-12-31 23:59:5
 
 Exports are encrypted by default using Laravel's `APP_KEY`. You can configure default models, scopes, relationships, archive disk, and archive path in `config/archive.php`, then override those defaults from the command line with options such as `--scope`, `--with`, `--without-scopes`, `--without-relationships`, `--unencrypted`, and `--dry-run`.
 
+### Scopes
+
+Archive queries can be narrowed with the model's local scopes. Scopes are written as `name` or `name:arg1,arg2`, and names may be camelCase, snake_case or kebab-case.
+
+```php
+class Post extends Model
+{
+    use Archiveable;
+
+    // Applied by default on every archive run (always allowed).
+    protected array $archiveScopes = ['published'];
+
+    // Additional scopes that may be requested with --scope.
+    protected array $archiveAllowedScopes = ['byAuthor'];
+
+    public function scopePublished(Builder $query): void { /* ... */ }
+
+    public function scopeByAuthor(Builder $query, string $authorId): void { /* ... */ }
+}
+```
+
+```php
+php artisan archive:run --model="App\\Models\\Post" --scope="byAuthor:42"
+```
+
+A `--scope` value (or the `scopes` option passed to `ArchiveManager::archive()`) must be one of the model's default `$archiveScopes` or listed in `$archiveAllowedScopes`. If the model doesn't declare `$archiveAllowedScopes`, the list comes from `archive.query.allowed_scopes` in the config. It must also be a real local scope on the model (`scopeFoo()` or a `#[Scope]` method), and it must receive a number of arguments the scope accepts. Anything else is rejected before a query runs, including query builder methods such as `delete` or `whereRaw`.
+
 ### Indexing the Archive Date Column
 
 `--before` and `--after` filter on the archive date column (`archive.query.date_column`, default `created_at`, or a model's `$archiveDateColumn`). **That column must be indexed in your application.** Laravel's `timestamps()` does not index `created_at`, and without an index every archive query can scan the entire table.

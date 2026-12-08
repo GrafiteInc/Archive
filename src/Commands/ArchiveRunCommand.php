@@ -12,7 +12,7 @@ class ArchiveRunCommand extends Command
         {--model= : Fully qualified model class to archive}
         {--before= : Archive rows with the archive date column before this timestamp}
         {--after= : Archive rows with the archive date column after this timestamp}
-        {--scope=* : Apply one or more local scopes, optionally with colon-delimited args}
+        {--scope=* : Apply one or more model-approved local scopes (default or $archiveAllowedScopes), optionally with colon-delimited args}
         {--without-scopes : Ignore model or config default scopes}
         {--with=* : Eager load one or more relationships}
         {--without-relationships : Ignore model or config default relationships}

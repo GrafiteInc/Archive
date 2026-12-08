@@ -15,6 +15,7 @@ use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
+use ReflectionMethod;
 use RuntimeException;
 use Throwable;
 
@@ -31,6 +32,10 @@ class ArchiveManager
     public const VERSION = 2;
 
     protected const TEMP_STREAM = 'php://temp/maxmemory:2097152';
+
+    protected const SCOPE_NAME_PATTERN = '/^[A-Za-z][A-Za-z0-9_-]*$/';
+
+    protected const MAX_SCOPE_ARGUMENT_LENGTH = 255;
 
     public function archive(string $modelClass, array $options = []): array
     {
@@ -296,9 +301,11 @@ class ArchiveManager
             $query->where($dateColumn, '<=', $this->parseDateValue($options['before']));
         }
 
+        // Scopes are validated in resolveScopes(). Builder::scopes() only ever
+        // dispatches to the model's local scopes, never to Builder methods.
         foreach ($scopes as $scope) {
             [$scopeName, $scopeArgs] = $this->parseScope($scope);
-            $query->{$scopeName}(...$scopeArgs);
+            $query->scopes([$scopeName => $scopeArgs]);
         }
 
         return $query;
@@ -312,11 +319,104 @@ class ArchiveManager
 
         $scopes = array_values(array_filter((array) ($options['scopes'] ?? [])));
 
-        if ($scopes !== []) {
-            return $scopes;
+        if ($scopes === []) {
+            $scopes = array_values(array_filter($model->archiveScopes()));
         }
 
-        return array_values(array_filter($model->archiveScopes()));
+        return $this->validateScopes($model, $scopes);
+    }
+
+    /**
+     * Ensure every scope is a local scope on the model that the model has
+     * approved for archiving (its default archive scopes or its allowed
+     * scopes), called with an acceptable set of arguments.
+     */
+    protected function validateScopes(Model $model, array $scopes): array
+    {
+        $modelClass = $model::class;
+        $allowed = $this->allowedScopeNames($model);
+
+        foreach ($scopes as $scope) {
+            if (! is_string($scope)) {
+                throw new InvalidArgumentException("Archive scopes for [{$modelClass}] must be strings.");
+            }
+
+            $rawName = trim(Str::before($scope, ':'));
+
+            if (preg_match(self::SCOPE_NAME_PATTERN, $rawName) !== 1) {
+                throw new InvalidArgumentException(
+                    "Invalid archive scope name for [{$modelClass}]: scope names may only contain letters, numbers, dashes and underscores."
+                );
+            }
+
+            [$name, $args] = $this->parseScope($scope);
+
+            if (! in_array($name, $allowed, true)) {
+                throw new InvalidArgumentException(
+                    "Scope [{$rawName}] is not an allowed archive scope on [{$modelClass}]. Add it to the model's \$archiveAllowedScopes or archive.query.allowed_scopes."
+                );
+            }
+
+            if (! $model->hasNamedScope($name)) {
+                throw new InvalidArgumentException(
+                    "Scope [{$rawName}] is allowed for archiving but is not a local scope on [{$modelClass}]."
+                );
+            }
+
+            $this->validateScopeArguments($model, $name, $rawName, $args);
+        }
+
+        return $scopes;
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    protected function allowedScopeNames(Model $model): array
+    {
+        $names = [];
+
+        foreach (array_merge($model->archiveScopes(), $model->archiveAllowedScopes()) as $entry) {
+            if (is_string($entry) && trim($entry) !== '') {
+                $names[] = Str::camel(trim(Str::before($entry, ':')));
+            }
+        }
+
+        return array_values(array_unique($names));
+    }
+
+    protected function validateScopeArguments(Model $model, string $name, string $rawName, array $args): void
+    {
+        $modelClass = $model::class;
+
+        foreach ($args as $arg) {
+            if (strlen($arg) > self::MAX_SCOPE_ARGUMENT_LENGTH || preg_match('/[\x00-\x1F\x7F]/', $arg) === 1) {
+                throw new InvalidArgumentException(
+                    "Scope [{$rawName}] on [{$modelClass}] received an invalid argument: arguments must be at most ".self::MAX_SCOPE_ARGUMENT_LENGTH.' characters with no control characters.'
+                );
+            }
+        }
+
+        $method = method_exists($model, 'scope'.ucfirst($name)) ? 'scope'.ucfirst($name) : $name;
+        $reflection = new ReflectionMethod($model, $method);
+
+        // The first parameter of a local scope is the query builder.
+        $parameters = array_slice($reflection->getParameters(), 1);
+        $required = max(0, $reflection->getNumberOfRequiredParameters() - 1);
+        $variadic = $parameters !== [] && end($parameters)->isVariadic();
+        $given = count($args);
+
+        if ($given < $required || (! $variadic && $given > count($parameters))) {
+            throw new InvalidArgumentException(sprintf(
+                'Scope [%s] on [%s] expects %s argument(s), %d given.',
+                $rawName,
+                $modelClass,
+                $variadic
+                    ? "at least {$required}"
+                    : ($required === count($parameters) ? (string) $required : $required.' to '.count($parameters)),
+                $given
+            ));
+        }
     }
 
     protected function resolveRelationships(Model $model, array $options): array

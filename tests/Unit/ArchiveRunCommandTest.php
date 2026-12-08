@@ -9,6 +9,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 class ArchiveRunCommandTest extends TestCase
@@ -132,6 +133,50 @@ class ArchiveRunCommandTest extends TestCase
         $this->assertSame(['Old Published Post', 'Old Draft Post'], array_column($records, 'title'));
     }
 
+    public static function builderMethodScopes(): array
+    {
+        return [
+            'delete' => ['delete'],
+            'whereRaw' => ['whereRaw:1=1'],
+            'truncate' => ['truncate'],
+        ];
+    }
+
+    #[DataProvider('builderMethodScopes')]
+    public function test_it_rejects_builder_methods_passed_as_scopes(string $scope): void
+    {
+        $this->seedTwoArticles();
+
+        foreach ([false, true] as $dryRun) {
+            $exitCode = Artisan::call('archive:run', [
+                '--model' => TestArticle::class,
+                '--disk' => 'archive-testing',
+                '--scope' => [$scope],
+                '--dry-run' => $dryRun,
+            ]);
+
+            $this->assertSame(1, $exitCode);
+            $this->assertStringContainsString('is not an allowed archive scope', Artisan::output());
+            $this->assertSame(2, TestArticle::query()->count());
+            $this->assertSame([], Storage::disk('archive-testing')->allFiles());
+        }
+    }
+
+    public function test_it_applies_a_default_scope_passed_on_the_cli(): void
+    {
+        $this->seedTwoArticles();
+
+        $exitCode = Artisan::call('archive:run', [
+            '--model' => TestArticle::class,
+            '--disk' => 'archive-testing',
+            '--scope' => ['published'],
+            '--dry-run' => true,
+        ]);
+
+        $this->assertSame(0, $exitCode);
+        $this->assertStringContainsString('archived 1 record(s) (dry-run)', Artisan::output());
+    }
+
     public function test_it_warns_when_a_date_filtered_archive_targets_an_unindexed_column(): void
     {
         $exitCode = Artisan::call('archive:run', [
@@ -175,6 +220,12 @@ class ArchiveRunCommandTest extends TestCase
 
         $this->assertSame(0, $exitCode);
         $this->assertStringNotContainsString('has no index', Artisan::output());
+    }
+
+    protected function seedTwoArticles(): void
+    {
+        TestArticle::query()->create(['title' => 'Published Post', 'status' => 'published']);
+        TestArticle::query()->create(['title' => 'Draft Post', 'status' => 'draft']);
     }
 }
 

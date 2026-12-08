@@ -29,6 +29,13 @@ return [
 		*/
 		'date_column' => 'created_at',
 		'scopes' => [],
+		/*
+		| Local scopes that may be requested with --scope (or the "scopes" option),
+		| beyond the default scopes above, which are always allowed. A model's
+		| $archiveAllowedScopes property overrides this list. Each entry must be a
+		| local scope on the model; anything else is rejected.
+		*/
+		'allowed_scopes' => [],
 		'relationships' => [],
 	],
 

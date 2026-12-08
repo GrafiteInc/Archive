@@ -24,6 +24,19 @@ trait Archiveable
         return (array) config('archive.query.scopes', []);
     }
 
+    /**
+     * Local scopes that callers (such as archive:run --scope) may apply, in
+     * addition to the model's default archive scopes, which are always allowed.
+     */
+    public function archiveAllowedScopes(): array
+    {
+        if (property_exists($this, 'archiveAllowedScopes')) {
+            return (array) $this->archiveAllowedScopes;
+        }
+
+        return (array) config('archive.query.allowed_scopes', []);
+    }
+
     public function archiveRelationships(): array
     {
         if (property_exists($this, 'archiveRelationships')) {
