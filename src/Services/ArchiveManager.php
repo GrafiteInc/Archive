@@ -16,6 +16,7 @@ use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
 use RuntimeException;
+use Throwable;
 
 class ArchiveManager
 {
@@ -113,6 +114,35 @@ class ArchiveManager
             'record_count' => $recordCount,
             'manifest' => $manifest,
         ];
+    }
+
+    /**
+     * Determine whether the model's archive date column leads an index on its table.
+     *
+     * Range filters can only use an index whose first column is the date column.
+     * Returns null when the index metadata cannot be read, so callers can skip
+     * the check rather than fail.
+     */
+    public function dateColumnIndexed(string $modelClass): ?bool
+    {
+        $model = $this->resolveModel($modelClass);
+        $column = Str::afterLast($model->archiveDateColumn(), '.');
+
+        try {
+            $indexes = $model->getConnection()->getSchemaBuilder()->getIndexes($model->getTable());
+        } catch (Throwable) {
+            return null;
+        }
+
+        foreach ($indexes as $index) {
+            $leading = $index['columns'][0] ?? null;
+
+            if (is_string($leading) && strcasecmp($leading, $column) === 0) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

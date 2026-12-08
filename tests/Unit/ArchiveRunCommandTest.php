@@ -131,6 +131,51 @@ class ArchiveRunCommandTest extends TestCase
         $this->assertSame(2, $header['manifest']['record_count']);
         $this->assertSame(['Old Published Post', 'Old Draft Post'], array_column($records, 'title'));
     }
+
+    public function test_it_warns_when_a_date_filtered_archive_targets_an_unindexed_column(): void
+    {
+        $exitCode = Artisan::call('archive:run', [
+            '--model' => TestArticle::class,
+            '--before' => '2024-12-31 23:59:59',
+            '--disk' => 'archive-testing',
+        ]);
+
+        $output = Artisan::output();
+
+        $this->assertSame(0, $exitCode);
+        $this->assertStringContainsString('archive date column "created_at" on table "test_articles" has no index', $output);
+        $this->assertStringContainsString("\$table->index(['created_at', 'id'])", $output);
+        $this->assertCount(1, Storage::disk('archive-testing')->files('archives'));
+    }
+
+    public function test_it_does_not_warn_when_the_date_column_is_indexed(): void
+    {
+        Schema::table('test_articles', function ($table) {
+            $table->index(['created_at', 'id']);
+        });
+
+        $exitCode = Artisan::call('archive:run', [
+            '--model' => TestArticle::class,
+            '--after' => '2024-01-01 00:00:00',
+            '--disk' => 'archive-testing',
+            '--dry-run' => true,
+        ]);
+
+        $this->assertSame(0, $exitCode);
+        $this->assertStringNotContainsString('has no index', Artisan::output());
+    }
+
+    public function test_it_does_not_warn_without_a_date_filter(): void
+    {
+        $exitCode = Artisan::call('archive:run', [
+            '--model' => TestArticle::class,
+            '--disk' => 'archive-testing',
+            '--dry-run' => true,
+        ]);
+
+        $this->assertSame(0, $exitCode);
+        $this->assertStringNotContainsString('has no index', Artisan::output());
+    }
 }
 
 class TestArticle extends Model

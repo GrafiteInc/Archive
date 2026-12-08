@@ -115,6 +115,39 @@ class ArchiveManagerTest extends TestCase
         $this->assertSame($rows, $count);
     }
 
+    public function test_date_column_without_an_index_is_reported_unindexed(): void
+    {
+        $this->assertFalse($this->manager()->dateColumnIndexed(StreamEntry::class));
+    }
+
+    public function test_date_column_leading_an_index_is_reported_indexed(): void
+    {
+        Schema::table('stream_entries', function ($table) {
+            $table->index(['created_at', 'id']);
+        });
+
+        $this->assertTrue($this->manager()->dateColumnIndexed(StreamEntry::class));
+    }
+
+    public function test_date_column_that_is_not_the_leading_index_column_is_reported_unindexed(): void
+    {
+        Schema::table('stream_entries', function ($table) {
+            $table->index(['title', 'created_at']);
+        });
+
+        $this->assertFalse($this->manager()->dateColumnIndexed(StreamEntry::class));
+    }
+
+    public function test_index_check_uses_the_models_custom_date_column(): void
+    {
+        Schema::table('stream_entries', function ($table) {
+            $table->index('updated_at');
+        });
+
+        $this->assertFalse($this->manager()->dateColumnIndexed(StreamEntry::class));
+        $this->assertTrue($this->manager()->dateColumnIndexed(UpdatedStreamEntry::class));
+    }
+
     public function test_it_uses_the_configured_chunk_size(): void
     {
         $this->seedEntries(5);
@@ -370,6 +403,17 @@ class StreamEntry extends Model
     {
         return $this->hasMany(StreamNote::class);
     }
+}
+
+class UpdatedStreamEntry extends Model
+{
+    use Archiveable;
+
+    protected $table = 'stream_entries';
+
+    protected $guarded = [];
+
+    protected string $archiveDateColumn = 'updated_at';
 }
 
 class StreamNote extends Model

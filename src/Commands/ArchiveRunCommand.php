@@ -40,6 +40,10 @@ class ArchiveRunCommand extends Command
 
         try {
             foreach ($models as $modelClass) {
+                if ($this->option('before') || $this->option('after')) {
+                    $this->warnIfDateColumnUnindexed($modelClass);
+                }
+
                 $result = $this->archiveManager->archive($modelClass, [
                     'before' => $this->option('before'),
                     'after' => $this->option('after'),
@@ -67,6 +71,25 @@ class ArchiveRunCommand extends Command
         }
 
         return self::SUCCESS;
+    }
+
+    protected function warnIfDateColumnUnindexed(string $modelClass): void
+    {
+        if ($this->archiveManager->dateColumnIndexed($modelClass) !== false) {
+            return;
+        }
+
+        $model = new $modelClass();
+        $column = $model->archiveDateColumn();
+
+        $this->warn(sprintf(
+            '[%s] archive date column "%s" on table "%s" has no index; date-range archives may scan the whole table. Add an index such as $table->index([\'%s\', \'%s\']).',
+            $modelClass,
+            $column,
+            $model->getTable(),
+            $column,
+            $model->getKeyName()
+        ));
     }
 
     protected function resolveModels(): array

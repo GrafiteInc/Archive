@@ -49,6 +49,39 @@ php artisan archive:run --model="App\\Models\\Post" --before="2024-12-31 23:59:5
 
 Exports are encrypted by default using Laravel's `APP_KEY`. You can configure default models, scopes, relationships, archive disk, and archive path in `config/archive.php`, then override those defaults from the command line with options such as `--scope`, `--with`, `--without-scopes`, `--without-relationships`, `--unencrypted`, and `--dry-run`.
 
+### Indexing the Archive Date Column
+
+`--before` and `--after` filter on the archive date column (`archive.query.date_column`, default `created_at`, or a model's `$archiveDateColumn`). **That column must be indexed in your application.** Laravel's `timestamps()` does not index `created_at`, and without an index every archive query can scan the entire table.
+
+Exports are read with `chunkById`, so each chunk filters by the date range and pages by primary key. Use a composite index that leads with the date column and includes the primary key:
+
+```php
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('posts', function (Blueprint $table) {
+            $table->index(['created_at', 'id']);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('posts', function (Blueprint $table) {
+            $table->dropIndex(['created_at', 'id']);
+        });
+    }
+};
+```
+
+A plain `$table->index('created_at')` is the minimum. The date column must be the first column of the index: an index on `['status', 'created_at']` will not serve the range filter.
+
+When a date-filtered `archive:run` finds no index led by the date column, it prints a warning before archiving that model. The archive still runs.
+
 ### Archive Format
 
 Archives are streamed in chunks of `archive.query.chunk_size` records (default `500`), so memory use stays flat regardless of how many records are exported. Each archive is a JSON Lines file:
