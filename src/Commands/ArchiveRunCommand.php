@@ -19,7 +19,7 @@ class ArchiveRunCommand extends Command
         {--disk= : Filesystem disk override}
         {--path= : Target archive path override}
         {--unencrypted : Store the payload without encryption}
-        {--dry-run : Resolve records and display the result without writing a file}';
+        {--dry-run : Count matching records and display the result without writing a file}';
 
     protected $description = 'Archive model records into encrypted export files.';
 

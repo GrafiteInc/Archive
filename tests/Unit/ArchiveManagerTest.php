@@ -7,6 +7,7 @@ use Grafite\Archive\Services\ArchiveManager;
 use Grafite\Archive\Services\ArchiveReader;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
@@ -168,6 +169,35 @@ class ArchiveManagerTest extends TestCase
         $this->assertSame(7, $result['record_count']);
         $this->assertSame(3, $result['manifest']['chunk_count']);
         $this->assertSame([], Storage::disk(self::DISK)->allFiles());
+    }
+
+    public function test_dry_run_does_not_hydrate_serialize_encrypt_or_store_records(): void
+    {
+        $this->seedEntries(7);
+
+        Crypt::spy();
+        Storage::spy();
+        DB::enableQueryLog();
+
+        $result = $this->manager()->archive(StreamEntry::class, [
+            'disk' => self::DISK,
+            'dry_run' => true,
+            'encrypt' => true,
+            'chunk_size' => 3,
+        ]);
+
+        $queries = DB::getQueryLog();
+
+        Crypt::shouldNotHaveReceived('encryptString');
+        Storage::shouldNotHaveReceived('disk');
+
+        $this->assertCount(1, $queries);
+        $this->assertStringContainsString('count(*)', $queries[0]['query']);
+
+        $this->assertNull($result['path']);
+        $this->assertSame(7, $result['record_count']);
+        $this->assertSame(3, $result['manifest']['chunk_count']);
+        $this->assertNull($result['manifest']['archive_id']);
     }
 
     public function test_relationships_are_eager_loaded_per_chunk(): void
