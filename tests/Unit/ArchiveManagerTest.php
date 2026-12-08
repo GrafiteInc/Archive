@@ -440,6 +440,63 @@ class ArchiveManagerTest extends TestCase
         app(ArchiveReader::class)->header(self::DISK, 'legacy.archive.json');
     }
 
+    public function test_non_model_classes_are_never_instantiated(): void
+    {
+        SideEffectProbe::$constructed = 0;
+
+        $this->assertModelRejected(SideEffectProbe::class, InvalidArgumentException::class, 'is not an Eloquent model');
+
+        $this->assertSame(0, SideEffectProbe::$constructed);
+    }
+
+    public function test_models_without_the_archiveable_trait_are_never_instantiated(): void
+    {
+        UnarchiveableProbe::$constructed = 0;
+
+        $this->assertModelRejected(UnarchiveableProbe::class, RuntimeException::class, 'must use the Archiveable trait');
+
+        $this->assertSame(0, UnarchiveableProbe::$constructed);
+    }
+
+    public function test_abstract_models_are_rejected(): void
+    {
+        $this->assertModelRejected(AbstractArchiveableEntry::class, InvalidArgumentException::class, 'cannot be instantiated');
+    }
+
+    public function test_unknown_classes_are_rejected(): void
+    {
+        $this->assertModelRejected('Tests\\Unit\\DoesNotExist', InvalidArgumentException::class, 'was not found');
+    }
+
+    /**
+     * Every public entry point that resolves a model must reject the class.
+     *
+     * @param  class-string<\Throwable>  $exception
+     */
+    protected function assertModelRejected(string $modelClass, string $exception, string $message): void
+    {
+        $calls = [
+            'archive' => fn () => $this->manager()->archive($modelClass, ['disk' => self::DISK]),
+            'archive (dry run)' => fn () => $this->manager()->archive($modelClass, ['disk' => self::DISK, 'dry_run' => true]),
+            'dateColumnIndexed' => fn () => $this->manager()->dateColumnIndexed($modelClass),
+        ];
+
+        foreach ($calls as $label => $call) {
+            try {
+                $call();
+            } catch (\Throwable $thrown) {
+                $this->assertInstanceOf($exception, $thrown, "{$label} threw the wrong exception: ".$thrown->getMessage());
+                $this->assertStringContainsString($message, $thrown->getMessage(), $label);
+
+                continue;
+            }
+
+            $this->fail("Expected {$label} to reject [{$modelClass}].");
+        }
+
+        $this->assertSame([], Storage::disk(self::DISK)->allFiles());
+    }
+
     protected function archiveMeasuringPeak(bool $encrypt): array
     {
         gc_collect_cycles();
@@ -611,4 +668,35 @@ class StreamNote extends Model
     protected $guarded = [];
 
     public $timestamps = false;
+}
+
+class SideEffectProbe
+{
+    public static int $constructed = 0;
+
+    public function __construct()
+    {
+        static::$constructed++;
+    }
+}
+
+class UnarchiveableProbe extends Model
+{
+    public static int $constructed = 0;
+
+    protected $table = 'stream_entries';
+
+    public function __construct(array $attributes = [])
+    {
+        static::$constructed++;
+
+        parent::__construct($attributes);
+    }
+}
+
+abstract class AbstractArchiveableEntry extends Model
+{
+    use Archiveable;
+
+    protected $table = 'stream_entries';
 }

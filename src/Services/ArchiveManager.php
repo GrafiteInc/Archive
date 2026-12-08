@@ -15,6 +15,7 @@ use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
+use ReflectionClass;
 use ReflectionMethod;
 use RuntimeException;
 use Throwable;
@@ -265,23 +266,30 @@ class ArchiveManager
         return json_encode($value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
     }
 
+    /**
+     * Validate the class by name and construct it only once it is known to be
+     * a concrete, Archiveable Eloquent model, so a rejected class's constructor
+     * never runs.
+     */
     protected function resolveModel(string $modelClass): Model
     {
         if (! class_exists($modelClass)) {
             throw new InvalidArgumentException("Model [{$modelClass}] was not found.");
         }
 
-        $model = new $modelClass();
-
-        if (! $model instanceof Model) {
+        if (! is_subclass_of($modelClass, Model::class)) {
             throw new InvalidArgumentException("Class [{$modelClass}] is not an Eloquent model.");
+        }
+
+        if (! (new ReflectionClass($modelClass))->isInstantiable()) {
+            throw new InvalidArgumentException("Model [{$modelClass}] cannot be instantiated.");
         }
 
         if (! in_array(Archiveable::class, class_uses_recursive($modelClass), true)) {
             throw new RuntimeException("Model [{$modelClass}] must use the Archiveable trait.");
         }
 
-        return $model;
+        return new $modelClass();
     }
 
     protected function buildQuery(Model $model, array $options, array $scopes, array $relationships): Builder

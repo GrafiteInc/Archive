@@ -222,6 +222,20 @@ class ArchiveRunCommandTest extends TestCase
         $this->assertStringNotContainsString('has no index', Artisan::output());
     }
 
+    public function test_it_never_instantiates_a_non_model_class_passed_as_the_model(): void
+    {
+        CommandSideEffectProbe::$constructed = 0;
+
+        $this->artisan('archive:run', [
+            '--model' => CommandSideEffectProbe::class,
+            '--before' => '2025-01-01',
+        ])
+            ->expectsOutputToContain('is not an Eloquent model')
+            ->assertFailed();
+
+        $this->assertSame(0, CommandSideEffectProbe::$constructed);
+    }
+
     protected function seedTwoArticles(): void
     {
         TestArticle::query()->create(['title' => 'Published Post', 'status' => 'published']);
@@ -242,5 +256,14 @@ class TestArticle extends Model
     public function scopePublished(Builder $query): Builder
     {
         return $query->where('status', 'published');
+    }
+}
+class CommandSideEffectProbe
+{
+    public static int $constructed = 0;
+
+    public function __construct()
+    {
+        static::$constructed++;
     }
 }
